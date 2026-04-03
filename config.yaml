@@ -1,0 +1,39 @@
+﻿# 周报工具配置（仅终端打印版）
+
+git:
+  author: ""
+  lookback_days: 7
+  repos:
+    - path: "/path/to/repo-1"
+      name: "项目1"
+    - path: "/path/to/repo-2"
+      name: "项目2"
+    - path: "/path/to/repo-3"
+      name: "项目3"
+
+llm:
+  base_url: "https://your-llm-endpoint/v1"
+  api_key: "YOUR_API_KEY"
+  model: "YOUR_MODEL_NAME"
+  timeout: 60
+  system_prompt: |
+    你是一个专业的技术周报撰写助手。
+    根据我提供的 git 提交记录，生成一份专业的中文周报。
+    周报格式如下（严格按此格式输出，不要加任何多余内容）：
+
+    ## 本周工作内容
+    （将提交记录归纳整理为 3-6 条工作要点，每条一行，以"-"开头）
+
+
+    ## 下周工作计划
+    （根据本周工作内容，合理推测下周延续工作，写 2-4 条）
+
+# 可选：钉钉客户端自动提交配置
+dingtalk:
+  exe_path: ""                         # 可填：D:/Program Files/DingDing/main/current/DingTalk.exe
+  title_re: "(钉钉|DingTalk)"          # 窗口标题匹配
+  launch_timeout: 25                   # 自动启动后等待窗口秒数
+  manual_focus: false                  # true 时手动聚焦输入框
+  no_submit: false                     # true 时只粘贴不发送
+  submit_shortcut: "^({ENTER})"        # 发送快捷键，默认 Ctrl+Enter
+  focus_wait: 10                       # 手动聚焦等待秒数
