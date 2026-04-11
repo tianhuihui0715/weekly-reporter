@@ -472,130 +472,212 @@ def average_repo_scores(days: List[dict]) -> Dict[str, float]:
     return out
 
 
-def build_daily_progress_seed(commits: List[dict]) -> List[dict]:
+def clamp_progress(progress: int, has_work: bool = True) -> int:
     """
-    基于提交构造“周一~周五”进度种子。
-    关键规则：若某天无提交且前后两天有提交（如周二），将前后两天工作量平均到三天。
+    统一约束完成度区间：
+    - 有工作内容时，不低于 30%
+    - 全局不高于 100%
     """
-    days: List[dict] = []
-    for i in range(5):
-        days.append(
+    progress = max(0, min(100, int(progress)))
+    if has_work:
+        return max(30, progress)
+    return progress
+
+
+def classify_file_cluster(path: str) -> Tuple[str, str]:
+    normalized = (path or "").replace("\\", "/").lower()
+    if normalized.endswith(".md") or "/prompts/" in normalized or "/prompt/" in normalized:
+        return "prompts", "提示词与模板"
+    if "/agent/tools/" in normalized:
+        return "agent_tools", "Agent工具能力"
+    if "/agent/" in normalized or "/workflow" in normalized:
+        return "agent_core", "Agent框架与工作流"
+    if "/api/" in normalized or "/services/" in normalized or "router" in normalized:
+        return "api_service", "接口与服务接入"
+    if "/frontend/" in normalized or "/web/" in normalized or "/ui/" in normalized:
+        return "frontend", "前端交互能力"
+
+    parts = [x for x in normalized.split("/") if x]
+    if len(parts) >= 3:
+        label = "/".join(parts[:3])
+    elif len(parts) >= 2:
+        label = "/".join(parts[:2])
+    else:
+        label = normalized or "general"
+    return f"path:{label}", label
+
+
+def build_cluster_task(cluster_key: str, messages: List[str], code_hints: List[str], sample_paths: List[str]) -> str:
+    msg_text = " ".join(clean_task_text(m) for m in messages if m).lower()
+
+    if cluster_key == "prompts":
+        return "补充workflow相关Markdown模板与提示词配置，支持通过读取md方式动态生成流程规则，并完成模板可用性验证"
+    if cluster_key == "agent_tools":
+        return "完善workflow agent的工具能力与执行控制，补齐消息处理、评分计算与工具注册等关键能力"
+    if cluster_key == "agent_core":
+        if "workflow" in msg_text or "agent" in msg_text:
+            return "搭建workflow专用agent基础框架，补齐controller、schema、service与工作流调度能力，并完成主链路联调"
+        return "完善agent核心框架与工作流调度逻辑，补齐关键模块能力并完成主流程验证"
+    if cluster_key == "api_service":
+        return "打通agent接口与服务路由，完成应用接入、调用链路联调与服务编排逻辑梳理"
+    if cluster_key == "frontend":
+        return "完善前端交互页面与功能联动逻辑，补齐界面流程验证和异常场景处理"
+
+    return compose_task_text(messages, code_hints)
+
+
+def build_weekly_task_units(commits: List[dict]) -> List[dict]:
+    grouped: Dict[str, dict] = {}
+    sorted_commits = sorted(commits, key=lambda x: x.get("date", ""))
+
+    for c in sorted_commits:
+        cluster_buckets: Dict[str, dict] = {}
+        files = c.get("files", []) or []
+        if not files:
+            cluster_buckets["general"] = {
+                "cluster_key": "general",
+                "cluster_label": "通用任务",
+                "paths": [],
+                "weight": 1.0,
+            }
+        else:
+            for f in files:
+                path = str(f.get("path", ""))
+                cluster_key, cluster_label = classify_file_cluster(path)
+                bucket = cluster_buckets.setdefault(
+                    cluster_key,
+                    {
+                        "cluster_key": cluster_key,
+                        "cluster_label": cluster_label,
+                        "paths": [],
+                        "weight": 0.0,
+                    },
+                )
+                bucket["paths"].append(path)
+                bucket["weight"] += float(f.get("insertions", 0)) + float(f.get("deletions", 0)) + 20.0
+
+        ordered_clusters = sorted(cluster_buckets.values(), key=lambda x: x["weight"], reverse=True)
+        selected_clusters: List[dict] = []
+        top_weight = ordered_clusters[0]["weight"] if ordered_clusters else 0.0
+        for bucket in ordered_clusters:
+            if len(selected_clusters) >= 3:
+                break
+            if selected_clusters and bucket["weight"] < max(30.0, top_weight * 0.18):
+                continue
+            selected_clusters.append(bucket)
+
+        for bucket in selected_clusters:
+            signature = clean_task_text(c.get("message", ""))[:60]
+            group_key = f"{c.get('repo','未知项目')}|{bucket['cluster_key']}|{signature}"
+            item = grouped.setdefault(
+                group_key,
+                {
+                    "repo": c.get("repo", "未知项目"),
+                    "cluster_key": bucket["cluster_key"],
+                    "messages": [],
+                    "code_hints": [],
+                    "evidence": [],
+                    "paths": [],
+                    "weight": 0.0,
+                    "first_date": c.get("date", ""),
+                },
+            )
+            item["messages"].append(c.get("message", ""))
+            item["code_hints"].extend(c.get("code_hints", [])[:4])
+            item["evidence"].append(f"{c.get('repo','未知项目')}/{c.get('hash','')}")
+            item["paths"].extend(bucket["paths"][:8])
+            item["weight"] += bucket["weight"]
+
+    units: List[dict] = []
+    for item in grouped.values():
+        task = build_cluster_task(
+            item["cluster_key"],
+            _uniq_keep_order([x for x in item["messages"] if x])[:3],
+            _uniq_keep_order([x for x in item["code_hints"] if x])[:6],
+            _uniq_keep_order([x for x in item["paths"] if x])[:8],
+        )
+        units.append(
             {
-                "day": WEEKDAYS_CN[i],
-                "repo_scores": {},
-                "messages": [],
-                "code_hints": [],
-                "evidence": [],
-                "has_commit": False,
-                "smoothed_from": [],
+                "project": item["repo"],
+                "task": task,
+                "evidence": _uniq_keep_order(item["evidence"])[:5],
+                "code_hints": _uniq_keep_order(item["code_hints"])[:6],
+                "weight": item["weight"],
+                "first_date": item["first_date"],
             }
         )
 
-    for c in commits:
-        try:
-            dt = datetime.strptime(c.get("date", ""), "%Y-%m-%d %H:%M")
-            idx = dt.weekday()
-        except Exception:
-            continue
-        if idx < 0 or idx > 4:
-            continue
+    units.sort(key=lambda x: (x["first_date"], -x["weight"]))
+    if len(units) > 5:
+        units = sorted(units, key=lambda x: x["weight"], reverse=True)[:5]
+        units.sort(key=lambda x: x["first_date"])
+    return units
 
-        d = days[idx]
-        repo = c.get("repo", "未知项目")
-        d["has_commit"] = True
-        d["repo_scores"][repo] = d["repo_scores"].get(repo, 0.0) + 1.0
-        msg = c.get("message", "").strip()
-        if msg:
-            d["messages"].append(msg)
-        for hint in c.get("code_hints", [])[:3]:
-            d["code_hints"].append(hint)
-        ev = f"{repo}/{c.get('hash','')}"
-        d["evidence"].append(ev)
 
-    # 单日缺口均摊：X(有)-Y(无)-Z(有) => 三天平均
-    for i in range(1, 4):
-        left = days[i - 1]
-        mid = days[i]
-        right = days[i + 1]
-        left_total = sum(left["repo_scores"].values())
-        mid_total = sum(mid["repo_scores"].values())
-        right_total = sum(right["repo_scores"].values())
-        if mid_total == 0 and left_total > 0 and right_total > 0:
-            repos = set(left["repo_scores"].keys()) | set(right["repo_scores"].keys())
-            for repo in repos:
-                total = left["repo_scores"].get(repo, 0.0) + right["repo_scores"].get(repo, 0.0)
-                share = total / 3.0
-                left["repo_scores"][repo] = share
-                mid["repo_scores"][repo] = share
-                right["repo_scores"][repo] = share
+def build_weekly_schedule(unit_count: int) -> List[int]:
+    if unit_count <= 0:
+        return []
+    if unit_count == 1:
+        return [0, 0, 0, 0, 0]
+    if unit_count == 2:
+        return [0, 0, 1, 1, 1]
+    if unit_count == 3:
+        return [0, 0, 1, 2, 2]
+    if unit_count == 4:
+        return [0, 1, 1, 2, 3]
+    return [0, 1, 2, 3, 4]
 
-            mid["smoothed_from"] = [left["day"], right["day"]]
-            mid["messages"] = (left["messages"][:1] + right["messages"][:1])[:2]
-            mid["code_hints"] = _uniq_keep_order((left.get("code_hints", [])[:2] + right.get("code_hints", [])[:2]))
-            mid["evidence"] = _uniq_keep_order((left["evidence"][:2] + right["evidence"][:2]))
 
-    # 连续缺失尾段均摊：如周三~周五无提交，则按周一/周二代码与工作量均摊到周三~周五
-    totals = [sum(d["repo_scores"].values()) for d in days]
-    if totals[2] == 0 and totals[3] == 0 and totals[4] == 0 and (totals[0] > 0 or totals[1] > 0):
-        sources = [d for d in days[:2] if sum(d["repo_scores"].values()) > 0]
-        if sources:
-            avg_scores = average_repo_scores(sources)
-            avg_messages = []
-            avg_codes = []
-            avg_evidence = []
-            for s in sources:
-                avg_messages.extend(s.get("messages", [])[:1])
-                avg_codes.extend(s.get("code_hints", [])[:2])
-                avg_evidence.extend(s.get("evidence", [])[:2])
+def build_daily_progress_seed(commits: List[dict]) -> List[dict]:
+    """
+    基于整周提交构造“周一~周五”进度种子。
+    不再严格按提交发生日映射，而是先提取整周任务单元，再平铺到 5 个工作日。
+    """
+    units = build_weekly_task_units(commits)
+    if not units:
+        return [
+            {
+                "day": day,
+                "project": "公共项目",
+                "task": "无新增提交，进行联调与自测",
+                "progress": 0,
+                "evidence": [],
+                "code_hints": [],
+                "smoothed_from": [],
+            }
+            for day in WEEKDAYS_CN[:5]
+        ]
 
-            src_days = [s["day"] for s in sources]
-            for i in [2, 3, 4]:
-                if sum(days[i]["repo_scores"].values()) > 0:
-                    continue
-                days[i]["repo_scores"] = dict(avg_scores)
-                days[i]["messages"] = _uniq_keep_order(avg_messages)[:2]
-                days[i]["code_hints"] = _uniq_keep_order(avg_codes)[:3]
-                days[i]["evidence"] = _uniq_keep_order(avg_evidence)[:3]
-                days[i]["smoothed_from"] = src_days[:]
-
-    totals = [sum(d["repo_scores"].values()) for d in days]
-    max_total = max(totals) if totals else 0.0
-
+    schedule = build_weekly_schedule(len(units))
+    first_progress_map = [45, 55, 60, 65, 70]
+    occurrence_map: Dict[int, int] = {}
     result: List[dict] = []
-    for d in days:
-        repo_scores = d["repo_scores"]
-        if repo_scores:
-            project = max(repo_scores.items(), key=lambda x: x[1])[0]
-            task = compose_task_text(d.get("messages", []), d.get("code_hints", []))
-        elif d["smoothed_from"]:
-            project = "跨项目"
-            src = d.get("smoothed_from", [])
-            if len(src) >= 2:
-                task = f"承接{src[0]}与{src[1]}工作推进"
-            else:
-                task = "承接前序工作推进并完成联调验证"
-        else:
-            project = "无"
-            task = "无新增提交，进行联调与自测"
 
-        total = sum(repo_scores.values())
-        if max_total <= 0:
-            progress = 0
+    for day_idx, unit_idx in enumerate(schedule):
+        unit = units[unit_idx]
+        occurrence = occurrence_map.get(unit_idx, 0)
+        occurrence_map[unit_idx] = occurrence + 1
+        day = WEEKDAYS_CN[day_idx]
+
+        if occurrence == 0:
+            task = unit["task"]
+            progress = first_progress_map[min(day_idx, len(first_progress_map) - 1)]
+        elif occurrence == 1:
+            task = unit["task"]
+            progress = 80
         else:
-            progress = int(round(total / max_total * 100))
-            if total > 0:
-                progress = max(progress, 10)
-            progress = min(progress, 100)
+            task = build_followup_stage_task(day, unit["task"], occurrence - 2)
+            progress = build_followup_stage_progress(day, occurrence - 2)
 
         result.append(
             {
-                "day": d["day"],
-                "project": project,
+                "day": day,
+                "project": unit["project"],
                 "task": task,
-                "progress": progress,
-                "evidence": _uniq_keep_order(d["evidence"])[:3],
-                "code_hints": _uniq_keep_order(d.get("code_hints", []))[:3],
-                "smoothed_from": d["smoothed_from"],
+                "progress": clamp_progress(progress, has_work=True),
+                "evidence": _uniq_keep_order(unit["evidence"])[:4],
+                "code_hints": _uniq_keep_order(unit.get("code_hints", []))[:4],
+                "smoothed_from": [],
             }
         )
 
@@ -629,7 +711,8 @@ def normalize_daily_progress(facts: dict, commits: List[dict]) -> List[dict]:
             progress = int(m.get("progress", s["progress"]))
         except Exception:
             progress = int(s["progress"])
-        progress = max(0, min(100, progress))
+        has_work = bool(str(task).strip()) and "无新增提交" not in str(task)
+        progress = clamp_progress(progress, has_work=has_work)
 
         evidence = m.get("evidence", s["evidence"])
         if not isinstance(evidence, list):
@@ -835,15 +918,145 @@ def diversify_weekday_progress(base_progress: List[int]) -> List[int]:
         down = candidate
         while down >= 0 and down in used:
             down -= 1
-        if down >= 0:
+        if down >= 30:
             out[i] = down
             used.add(down)
             continue
 
         # 极端情况下保底
-        out[i] = candidate
+        out[i] = clamp_progress(candidate, has_work=True)
         used.add(candidate)
     return out
+
+
+def build_task_theme(task: str) -> str:
+    """
+    提取一个更短的任务主题，用于生成后续分阶段事项。
+    """
+    t = clean_task_text(task)
+    t = re.split(r"[，。；;]", t)[0].strip()
+    t = re.sub(r"\s+", " ", t).strip()
+    if len(t) > 30:
+        t = t[:30].rstrip("，、 ")
+    return t or "核心事项推进"
+
+
+def build_followup_stage_task(day: str, task: str, stage_index: int) -> str:
+    """
+    当同一任务出现超过两天时，为后续天数生成差异化阶段任务。
+    """
+    theme = build_task_theme(task)
+
+    variants = {
+        "周三": f"围绕{theme}继续完成联调串联、关键节点核对与遗留问题修正，并补齐主流程验证",
+        "周四": f"基于{theme}开展异常分支排查、失败场景验证与稳定性回归，进一步完善边界处理",
+        "周五": f"针对{theme}完成结果收口、交付说明整理与最终质量确认，并同步确认上线前状态",
+    }
+    if day in variants:
+        return variants[day]
+
+    generic = [
+        f"围绕{theme}推进后续验证与问题修正，并补充关键链路检查",
+        f"围绕{theme}开展回归复核与结果收口，并完善交付前确认工作",
+        f"围绕{theme}补齐细节优化与质量复查，确保整体交付稳定",
+    ]
+    return generic[min(max(stage_index, 0), len(generic) - 1)]
+
+
+def build_followup_stage_progress(day: str, stage_index: int = 0) -> int:
+    """
+    为新开启的阶段任务生成一个较低但自然的起始完成度。
+    """
+    base_map = {
+        "周一": 30,
+        "周二": 30,
+        "周三": 35,
+        "周四": 40,
+        "周五": 45,
+    }
+    base = base_map.get(day, 30)
+    return min(85, base + stage_index * 8)
+
+
+def extract_task_root_theme(task: str) -> str:
+    """
+    抽取分阶段任务里的共同主题，便于识别“同一主线的不同阶段”。
+    """
+    t = clean_task_text(task)
+    patterns = [
+        r"(?:围绕|基于|针对)(.+?)(?:继续完成|推进|开展|完成)",
+        r"(?:围绕|基于|针对)(.+?)(?:，|。|；|$)",
+    ]
+    for pattern in patterns:
+        m = re.search(pattern, t)
+        if m:
+            root = re.sub(r"\s+", " ", m.group(1)).strip("，。；; ")
+            if root:
+                return root
+    return build_task_theme(t)
+
+
+def should_add_carryover(prev_task: str, current_task: str) -> bool:
+    """
+    只有当前后两天不是同一主题的任务时，才追加“延续推进”。
+    避免周四/周五这种同主题阶段任务重复描述。
+    """
+    prev_theme = extract_task_root_theme(prev_task)
+    current_theme = extract_task_root_theme(current_task)
+    if not prev_theme or not current_theme:
+        return False
+    return prev_theme != current_theme
+
+
+def build_carryover_text(task: str) -> str:
+    """
+    将跨天续推进任务改写成更自然的中文表达。
+    """
+    theme = extract_task_root_theme(task)
+    if not theme:
+        return "继续推进前序工作并完成收口"
+    return f"继续推进{theme}相关工作，完成剩余问题处理与结果确认"
+
+
+def enforce_task_repeat_rules(daily_rows: List[dict]) -> List[dict]:
+    """
+    约束周报任务分布：
+    1) 同一基础任务最多保留两天；
+    2) 若首次未完成，则第二次出现时必须收敛到 100%；
+    3) 第三次及以后改写为新的分阶段事项，避免整周重复。
+    """
+    occurrence_map: Dict[str, List[int]] = {}
+    for idx, row in enumerate(daily_rows):
+        task_key = str(row.get("task_key", "")).strip() or clean_task_text(str(row.get("task", "")))
+        row["task_key"] = task_key
+        occurrence_map.setdefault(task_key, []).append(idx)
+
+    for task_key, indexes in occurrence_map.items():
+        if len(indexes) >= 2:
+            first_idx, second_idx = indexes[0], indexes[1]
+            first_progress = int(daily_rows[first_idx].get("progress", 0))
+            if first_progress < 100:
+                daily_rows[second_idx]["progress"] = 100
+                daily_rows[second_idx]["secondary_task"] = build_followup_stage_task(
+                    str(daily_rows[second_idx].get("day", "")),
+                    task_key,
+                    0,
+                )
+                daily_rows[second_idx]["secondary_progress"] = build_followup_stage_progress(
+                    str(daily_rows[second_idx].get("day", "")),
+                    0,
+                )
+
+        if len(indexes) <= 2:
+            continue
+
+        stage_offset = 1 if int(daily_rows[indexes[1]].get("progress", 0)) == 100 else 0
+        for stage_index, idx in enumerate(indexes[2:], start=stage_offset):
+            row = daily_rows[idx]
+            row["task"] = build_followup_stage_task(str(row.get("day", "")), task_key, stage_index)
+            row["task_key"] = clean_task_text(row["task"])
+
+    return daily_rows
 
 
 def render_daily_report_from_facts(facts: dict) -> str:
@@ -877,7 +1090,7 @@ def render_daily_report_from_facts(facts: dict) -> str:
             progress = int(d.get("progress", 0))
         except Exception:
             progress = 0
-        progress = max(0, min(100, progress))
+        progress = clamp_progress(progress, has_work=bool(str(task).strip()))
 
         if not project.endswith("项目"):
             project_line = f"{project}项目"
@@ -889,13 +1102,18 @@ def render_daily_report_from_facts(facts: dict) -> str:
                 "day": day,
                 "project_line": project_line,
                 "task": task,
+                "task_key": clean_task_text(str(d.get("task", task))),
                 "progress": progress,
+                "secondary_task": "",
+                "secondary_progress": 0,
             }
         )
 
     progressed = diversify_weekday_progress([int(x["progress"]) for x in daily_rows])
     for i, p in enumerate(progressed):
-        daily_rows[i]["progress"] = p
+        daily_rows[i]["progress"] = clamp_progress(p, has_work=bool(str(daily_rows[i].get("task", "")).strip()))
+
+    daily_rows = enforce_task_repeat_rules(daily_rows)
 
     lines: List[str] = []
     for i, row in enumerate(daily_rows):
@@ -905,11 +1123,15 @@ def render_daily_report_from_facts(facts: dict) -> str:
             prev = daily_rows[i - 1]
             prev_task = str(prev.get("task", "")).strip()
             prev_progress = int(prev.get("progress", 0))
-            if prev_task and prev_task != row["task"] and prev_progress < 100:
+            if prev_task and prev_task != row["task"] and prev_progress < 100 and should_add_carryover(prev_task, str(row["task"])):
                 carry_p = 100
-                task_parts.append(f"延续推进：{prev_task} 完成度 {carry_p}%")
+                task_parts.append(f"{build_carryover_text(prev_task)} 完成度 {carry_p}%")
 
         task_parts.append(f"{row['task']} 完成度 {row['progress']}%")
+        secondary_task = str(row.get("secondary_task", "")).strip()
+        secondary_progress = clamp_progress(int(row.get("secondary_progress", 0)), has_work=bool(secondary_task)) if secondary_task else 0
+        if secondary_task:
+            task_parts.append(f"{secondary_task} 完成度 {secondary_progress}%")
 
         lines.append(row["day"])
         lines.append(row["project_line"])
