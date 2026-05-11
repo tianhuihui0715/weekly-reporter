@@ -1,20 +1,23 @@
 ﻿# 周报工具配置（仅终端打印版）
 
 git:
-  author: ""
+  author: "tiangengyuan"
   lookback_days: 7
   repos:
-    - path: "/path/to/repo-1"
-      name: "项目1"
-    - path: "/path/to/repo-2"
-      name: "项目2"
-    - path: "/path/to/repo-3"
-      name: "项目3"
+    - path: "D:/project/PandaWiki-main"
+      name: "台州科研助手"
+    - path: "D:/project/ai-medical-college"
+      name: "广东医科大学AI医学院"
+    - path: "D:/project/ai-kd-management"
+      name: "南方医院项目"
+    - path: "D:/project/fe/fx-web"
+      name: "协和变态反应项目"
+
 
 llm:
-  base_url: "https://your-llm-endpoint/v1"
-  api_key: "YOUR_API_KEY"
-  model: "YOUR_MODEL_NAME"
+  base_url: "http://10.131.102.25:9000/v1"
+  api_key: "fxvKIbTBpZCwzbv6O1NQlTBD689216AP"
+  model: "Qwen3-80B-A3B"
   timeout: 60
   system_prompt: |
     你是一个专业的技术周报撰写助手。
@@ -27,13 +30,3 @@ llm:
 
     ## 下周工作计划
     （根据本周工作内容，合理推测下周延续工作，写 2-4 条）
-
-# 可选：钉钉客户端自动提交配置
-dingtalk:
-  exe_path: ""                         # 可填：D:/Program Files/DingDing/main/current/DingTalk.exe
-  title_re: "(钉钉|DingTalk)"          # 窗口标题匹配
-  launch_timeout: 25                   # 自动启动后等待窗口秒数
-  manual_focus: false                  # true 时手动聚焦输入框
-  no_submit: false                     # true 时只粘贴不发送
-  submit_shortcut: "^({ENTER})"        # 发送快捷键，默认 Ctrl+Enter
-  focus_wait: 10                       # 手动聚焦等待秒数
